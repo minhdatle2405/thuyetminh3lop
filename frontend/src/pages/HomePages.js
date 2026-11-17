@@ -1,54 +1,353 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import * as narrationApi from '../services/api';
+import { playAISpeech, stopCurrentAI, setAIVolume } from '../services/aiSpeaker';
 import ControlPanel from '../components/ControlPanel';
 import AudioPlayer from '../components/AudioPlayer';
 import Subtitles from '../components/Subtitles';
+import { translations } from '../translations';
 
 export default function HomePages() {
+  const [uiLang, setUiLang] = useState('vi');
+  const t = translations[uiLang] || translations.vi;
+
   const [isRunning, setIsRunning] = useState(false);
+  const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [statusMsg, setStatusMsg] = useState({ text: '', type: 'info' });
-  const [videoUrl, setVideoUrl] = useState('');
+  const [videoUrl, setVideoUrl] = useState('https://www.youtube.com/watch?v=C2Uconj2F1g');
+  const [currentVideoId, setCurrentVideoId] = useState('C2Uconj2F1g');
+  const [isLoadingVideo, setIsLoadingVideo] = useState(false);
+
+  // Danh sách phân đoạn phụ đề đã dịch
+  const [segments, setSegments] = useState([]);
+  const [currentSegment, setCurrentSegment] = useState(null);
+  const [pastSegments, setPastSegments] = useState([]);
+
+  // Cấu hình âm lượng & thuyết minh
   const [settings, setSettings] = useState({
     targetLanguage: 'vi',
-    voice: 'Nam',
+    voice: 'Marin', // Mặc định Giọng nữ
     showSubtitles: true,
-    originalVolume: 50,
-    narrationVolume: 80,
+    originalVolume: 40,
+    narrationVolume: 90,
   });
 
-  useEffect(() => {
-    narrationApi.getSettings()
-      .then((res) => {
-        if (res.data?.data) {
-          setSettings(res.data.data);
-          if (typeof res.data.data.isRunning === 'boolean') {
-            setIsRunning(res.data.data.isRunning);
-          }
-        }
-      })
-      .catch(() => {
-        setStatusMsg({ text: '⚠️ Chưa kết nối được Backend (hãy chạy sever.js cổng 3001).', type: 'warn' });
-      });
-  }, []);
+  const timerRef = useRef(null);
+  const currentTimeRef = useRef(0);
+  const lastSpokenIdRef = useRef(null);
+  const segmentsRef = useRef([]);
+  const currentSegmentRef = useRef(null);
+  const isRunningRef = useRef(false);
+  const isVideoPlayingRef = useRef(false);
+  const settingsRef = useRef(settings);
+  const playerRef = useRef(null);
 
-  const handleToggleRunning = async () => {
-    try {
-      if (!isRunning) {
-        const res = await narrationApi.startNarration(settings);
-        setIsRunning(true);
-        setStatusMsg({ text: res.data.message || 'Đã khởi chạy thuyết minh!', type: 'success' });
-      } else {
-        const res = await narrationApi.stopNarration();
-        setIsRunning(false);
-        setStatusMsg({ text: res.data.message || 'Đã dừng thuyết minh.', type: 'info' });
+  useEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
+
+  useEffect(() => {
+    currentSegmentRef.current = currentSegment;
+  }, [currentSegment]);
+
+  useEffect(() => {
+    isRunningRef.current = isRunning;
+  }, [isRunning]);
+
+  useEffect(() => {
+    isVideoPlayingRef.current = isVideoPlaying;
+  }, [isVideoPlaying]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  // Điều khiển âm lượng video gốc trực tiếp qua YouTube Iframe API Player
+  useEffect(() => {
+    if (playerRef.current && typeof playerRef.current.setVolume === 'function') {
+      try {
+        const vol = Number(settings.originalVolume);
+        playerRef.current.setVolume(vol);
+        if (vol === 0) {
+          playerRef.current.mute();
+        } else if (typeof playerRef.current.isMuted === 'function' && playerRef.current.isMuted()) {
+          playerRef.current.unMute();
+        }
+      } catch (err) {
+        console.warn('Lỗi điều chỉnh âm lượng YouTube:', err);
       }
-    } catch (err) {
-      setStatusMsg({ text: err.response?.data?.message || 'Lỗi khi gửi yêu cầu lên server!', type: 'error' });
+    }
+  }, [settings.originalVolume]);
+
+  // Khởi tạo YouTube Iframe API
+  useEffect(() => {
+    if (!window.YT) {
+      const tag = document.createElement('script');
+      tag.src = 'https://www.youtube.com/iframe_api';
+      const firstScriptTag = document.getElementsByTagName('script')[0];
+      firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+    }
+
+    const initPlayer = () => {
+      if (window.YT && window.YT.Player) {
+        playerRef.current = new window.YT.Player('youtube-player-iframe', {
+          videoId: currentVideoId,
+          playerVars: {
+            enablejsapi: 1,
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: (e) => {
+              if (e.target && typeof e.target.setVolume === 'function') {
+                e.target.setVolume(settings.originalVolume);
+              }
+            },
+            onStateChange: onPlayerStateChange,
+          },
+        });
+      }
+    };
+
+    if (window.YT && window.YT.Player) {
+      initPlayer();
+    } else {
+      window.onYouTubeIframeAPIReady = initPlayer;
+    }
+
+    return () => {
+      if (playerRef.current && playerRef.current.destroy) {
+        playerRef.current.destroy();
+      }
+    };
+  }, [currentVideoId]);
+
+  // Bắt sự kiện khi người dùng Play/Pause trực tiếp trên video YouTube
+  const onPlayerStateChange = (event) => {
+    if (event.data === 1) { // PLAYING
+      console.log('Video đang PHÁT');
+      setIsVideoPlaying(true);
+      startSyncWithPlayer();
+    } else if (event.data === 2 || event.data === 0) { // PAUSED / ENDED
+      console.log('Video TẠM DỪNG / KẾT THÚC');
+      setIsVideoPlaying(false);
+      pauseSyncLoop();
     }
   };
 
+  // Nạp video YouTube & Dịch phụ đề
+  const handleLoadAndTranslate = async () => {
+    if (!videoUrl.trim()) return;
+
+    try {
+      setIsLoadingVideo(true);
+      setStatusMsg({ text: t.loadingYoutube, type: 'info' });
+
+      const res = await narrationApi.loadAndTranslateYoutube({
+        videoUrl: videoUrl.trim(),
+        targetLanguage: settings.targetLanguage,
+        voice: settings.voice,
+      });
+
+      if (res.data?.data) {
+        const data = res.data.data;
+        setCurrentVideoId(data.videoId);
+        setSegments(data.segments || []);
+        setCurrentSegment(null);
+        setPastSegments([]);
+        setStatusMsg({
+          text: `✅ ${res.data.message} (${data.segments?.length || 0} phân đoạn đã được nạp sẵn sàng).`,
+          type: 'success'
+        });
+
+        if (playerRef.current && playerRef.current.cueVideoById) {
+          playerRef.current.cueVideoById(data.videoId);
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      setStatusMsg({
+        text: `❌ ${err.response?.data?.message || err.message}`,
+        type: 'error'
+      });
+    } finally {
+      setIsLoadingVideo(false);
+    }
+  };
+
+  // PHÁT GIỌNG ĐỌC AI CHO CÂU PHỤ ĐỀ (Tách biệt rõ rệt Giọng Nữ và Giọng Nam)
+  const triggerAISpeech = (active, overrideVoice) => {
+    const textToSpeak = active.translatedText || active.originalText;
+    if (!textToSpeak) return;
+
+    const currentVoice = overrideVoice || settingsRef.current.voice;
+    const currentLang = settingsRef.current.targetLanguage;
+    const rawVol = settingsRef.current.narrationVolume;
+    const currentVol = (typeof rawVol === 'number' ? rawVol : 90) / 100;
+
+    playAISpeech(textToSpeak, {
+      lang: currentLang,
+      voice: currentVoice,
+      volume: currentVol,
+    });
+  };
+
+  // Vòng lặp đồng bộ phụ đề và AI đọc theo thời gian thực của Video YouTube
+  const startSyncWithPlayer = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+
+    timerRef.current = setInterval(() => {
+      let currTime = 0;
+      if (playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
+        currTime = playerRef.current.getCurrentTime();
+      } else {
+        currentTimeRef.current += 0.25;
+        currTime = currentTimeRef.current;
+      }
+
+      const currentList = segmentsRef.current;
+      if (!currentList || currentList.length === 0) return;
+
+      const active = currentList.find((seg) => currTime >= seg.start && currTime <= seg.end);
+      if (active) {
+        setCurrentSegment(active);
+
+        // KHI BẮT GẶP PHÂN ĐOẠN MỚI: AI TỰ ĐỘNG ĐỌC
+        if (lastSpokenIdRef.current !== active.id) {
+          lastSpokenIdRef.current = active.id;
+
+          setPastSegments((prev) => {
+            if (!prev.some((p) => p.id === active.id)) {
+              return [...prev, active];
+            }
+            return prev;
+          });
+
+          // KÍCH HOẠT AI ĐỌC
+          if (isRunningRef.current) {
+            triggerAISpeech(active);
+          }
+        }
+      } else {
+        const passed = currentList.filter((seg) => currTime > seg.end);
+        if (passed.length > 0) {
+          setPastSegments(passed);
+        }
+      }
+    }, 250);
+  };
+
+  const pauseSyncLoop = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    stopCurrentAI();
+  };
+
+  // Bắt đầu / Dừng chế độ thuyết minh
+  const handleToggleRunning = async () => {
+    try {
+      if (!isRunning) {
+        if (!segments || segments.length === 0) {
+          setIsLoadingVideo(true);
+          const res = await narrationApi.loadAndTranslateYoutube({
+            videoUrl: videoUrl.trim(),
+            targetLanguage: settings.targetLanguage,
+            voice: settings.voice,
+          });
+          const segs = res.data?.data?.segments || [];
+          setSegments(segs);
+          if (res.data?.data?.videoId) {
+            setCurrentVideoId(res.data.data.videoId);
+          }
+          setIsLoadingVideo(false);
+        }
+
+        await narrationApi.startNarration(settings);
+        setIsRunning(true);
+        setStatusMsg({ text: '🎙️ ' + t.startSuccess, type: 'success' });
+
+        if (playerRef.current && typeof playerRef.current.playVideo === 'function') {
+          playerRef.current.playVideo();
+        }
+
+        startSyncWithPlayer();
+
+        if (currentSegmentRef.current) {
+          triggerAISpeech(currentSegmentRef.current);
+        }
+      } else {
+        await narrationApi.stopNarration();
+        setIsRunning(false);
+        setStatusMsg({ text: t.stopSuccess, type: 'info' });
+        pauseSyncLoop();
+      }
+    } catch (err) {
+      setIsLoadingVideo(false);
+      setStatusMsg({ text: err.response?.data?.message || t.requestError, type: 'error' });
+    }
+  };
+
+  // KHI THAY ĐỔI CẤU HÌNH (NGÔN NGỮ ĐÍCH HOẶC GIỌNG ĐỌC AI NAM/NỮ)
   const handleChangeSetting = async (field, value) => {
-    setSettings((prev) => ({ ...prev, [field]: value }));
+    const updatedSettings = { ...settings, [field]: value };
+    setSettings(updatedSettings);
+    settingsRef.current = updatedSettings;
+
+    // 1. KHI ĐỔI GIỌNG ĐỌC AI (GIỌNG NỮ <-> GIỌNG NAM)
+    if (field === 'voice') {
+      console.log(`[Voice Changed]: Chuyển sang giọng: ${value}`);
+      const activeSeg = currentSegmentRef.current || segmentsRef.current[0];
+      if (activeSeg) {
+        // Phát ngay lập tức câu phụ đề hiện tại bằng chất giọng mới
+        triggerAISpeech(activeSeg, value);
+      }
+    }
+
+    // 2. KHI ĐỔI NGÔN NGỮ ĐÍCH
+    if (field === 'targetLanguage') {
+      const newLang = value;
+
+      const activeSeg = currentSegmentRef.current || segmentsRef.current[0];
+      if (activeSeg) {
+        const textToTranslate = activeSeg.originalText || activeSeg.text;
+        narrationApi.quickTranslate({
+          text: textToTranslate,
+          targetLang: newLang,
+          voice: updatedSettings.voice,
+        }).then((res) => {
+          if (res.data?.data) {
+            const { translatedText, audioUrl } = res.data.data;
+            const updatedActive = { ...activeSeg, translatedText, audioUrl };
+            setCurrentSegment(updatedActive);
+
+            if (isRunningRef.current && isVideoPlayingRef.current) {
+              triggerAISpeech(updatedActive);
+            }
+          }
+        }).catch((err) => console.error('Lỗi dịch realtime:', err));
+      }
+
+      if (segmentsRef.current && segmentsRef.current.length > 0) {
+        narrationApi.retranslateAllSegments({
+          segments: segmentsRef.current,
+          targetLang: newLang,
+          voice: updatedSettings.voice,
+        }).then((res) => {
+          if (res.data?.data) {
+            setSegments(res.data.data);
+            setPastSegments((prev) => {
+              return prev.map((p) => {
+                const matched = res.data.data.find((m) => m.id === p.id);
+                return matched ? { ...p, translatedText: matched.translatedText, audioUrl: matched.audioUrl } : p;
+              });
+            });
+          }
+        }).catch((err) => console.error('Lỗi dịch danh sách:', err));
+      }
+    }
+
+    // 3. KHI ĐIỀU CHỈNH ÂM LƯỢNG THUYẾT MINH
+    if (field === 'narrationVolume') {
+      const volNum = Number(value);
+      setAIVolume(volNum / 100);
+    }
 
     if (isRunning) {
       try {
@@ -57,7 +356,7 @@ export default function HomePages() {
         if (field === 'originalVolume') await narrationApi.updateOriginalVolume(value);
         if (field === 'narrationVolume') await narrationApi.updateNarrationVolume(value);
       } catch (err) {
-        console.error('Lỗi cập nhật cấu hình tức thì:', err);
+        console.error(err);
       }
     }
   };
@@ -74,29 +373,123 @@ export default function HomePages() {
   };
 
   return (
-    <div style={{ maxWidth: '800px', margin: '0 auto', padding: '0 16px' }}>
-      <div style={{ textAlign: 'center', marginBottom: '24px' }}>
-        <h1 style={{ color: '#0f172a', margin: '0 0 8px 0' }}>Hệ Thống Thuyết Minh & Dịch Video 3 Lớp</h1>
-        <p style={{ color: '#64748b', margin: 0 }}>Đồ án môn Công nghệ Phần mềm - Nhóm 9</p>
+    <div style={{ maxWidth: '920px', margin: '0 auto', padding: '24px 16px 40px 16px', fontFamily: 'system-ui, -apple-system, sans-serif' }}>
+      {/* Nút đổi ngôn ngữ giao diện */}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '8px', marginBottom: '16px' }}>
+        <span style={{ fontSize: '13px', fontWeight: 'bold', color: '#64748b' }}>🌐 Language:</span>
+        <button
+          onClick={() => setUiLang('vi')}
+          style={{
+            padding: '6px 14px',
+            borderRadius: '6px',
+            border: uiLang === 'vi' ? '2px solid #2563eb' : '1px solid #cbd5e1',
+            backgroundColor: uiLang === 'vi' ? '#eff6ff' : '#ffffff',
+            color: uiLang === 'vi' ? '#1d4ed8' : '#475569',
+            fontWeight: 'bold',
+            cursor: 'pointer',
+            fontSize: '13px'
+          }}
+        >
+          🇻🇳 Tiếng Việt
+        </button>
+        <button
+          onClick={() => setUiLang('en')}
+          style={{
+            padding: '6px 14px',
+            borderRadius: '6px',
+            border: uiLang === 'en' ? '2px solid #2563eb' : '1px solid #cbd5e1',
+            backgroundColor: uiLang === 'en' ? '#eff6ff' : '#ffffff',
+            color: uiLang === 'en' ? '#1d4ed8' : '#475569',
+            fontWeight: 'bold',
+            cursor: 'pointer',
+            fontSize: '13px'
+          }}
+        >
+          🇬🇧 English
+        </button>
       </div>
 
-      {/* Box tải video lên theo thực thể VIDEO_SOURCE */}
-      <div style={{ backgroundColor: '#ffffff', borderRadius: '10px', padding: '20px', marginBottom: '20px', boxShadow: '0 2px 4px rgba(0,0,0,0.05)' }}>
-        <h3 style={{ margin: '0 0 12px 0', color: '#1e293b', fontSize: '18px' }}>📹 Nguồn Video Đầu Vào (Video Source)</h3>
-        <div style={{ display: 'flex', gap: '10px' }}>
+      {/* Tiêu đề */}
+      <div style={{ textAlign: 'center', marginBottom: '24px' }}>
+        <h1 style={{ color: '#0f172a', margin: '0 0 8px 0', fontSize: '26px', fontWeight: '800' }}>
+          {t.appTitle}
+        </h1>
+      </div>
+
+      {/* 1. KHỐI VIDEO YOUTUBE & Ô PHỤ ĐỀ REAL-TIME */}
+      <div style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '20px', marginBottom: '20px', boxShadow: '0 4px 12px rgba(0,0,0,0.06)' }}>
+        <h3 style={{ margin: '0 0 12px 0', color: '#1e293b', fontSize: '18px' }}>
+          {t.videoSourceTitle}
+        </h3>
+        <div style={{ display: 'flex', gap: '10px', marginBottom: '16px' }}>
           <input 
             type="text" 
-            placeholder="Dán URL video hoặc đường dẫn file (mp4, mkv)..." 
+            placeholder={t.videoPlaceholder} 
             value={videoUrl}
             onChange={(e) => setVideoUrl(e.target.value)}
             style={{ flex: 1, padding: '10px', borderRadius: '6px', border: '1px solid #cbd5e1', outline: 'none' }}
           />
-          <button style={{ padding: '10px 18px', backgroundColor: '#3b82f6', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 'bold', cursor: 'pointer' }}>
-            Nạp Video
+          <button 
+            onClick={handleLoadAndTranslate}
+            disabled={isLoadingVideo}
+            style={{ 
+              padding: '10px 18px', 
+              backgroundColor: isLoadingVideo ? '#94a3b8' : '#3b82f6', 
+              color: '#fff', 
+              border: 'none', 
+              borderRadius: '6px', 
+              fontWeight: 'bold', 
+              cursor: isLoadingVideo ? 'not-allowed' : 'pointer' 
+            }}
+          >
+            {isLoadingVideo ? '⏳ Đang dịch...' : t.loadVideoBtn}
           </button>
         </div>
+
+        {/* Khung video YouTube */}
+        <div style={{ position: 'relative', paddingBottom: '52%', height: 0, overflow: 'hidden', borderRadius: '10px', backgroundColor: '#000' }}>
+          <div id="youtube-player-iframe" style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%' }} />
+        </div>
+
+        {/* Ô PHỤ ĐỀ THỜI GIAN THỰC NẰM NGAY DƯỚI VIDEO */}
+        {settings.showSubtitles && (
+          <div style={{
+            marginTop: '16px',
+            backgroundColor: '#0f172a',
+            color: '#38bdf8',
+            padding: '16px 20px',
+            borderRadius: '10px',
+            textAlign: 'center',
+            border: '2px solid #0284c7',
+            boxShadow: '0 4px 12px rgba(2,132,199,0.15)',
+            minHeight: '75px',
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'center',
+            alignItems: 'center'
+          }}>
+            <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+              🎬 {t.realtimeSubTitle}
+            </div>
+            {currentSegment ? (
+              <div>
+                <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#ffffff', marginBottom: '2px' }}>
+                  "{currentSegment.translatedText}"
+                </div>
+                <div style={{ fontSize: '13px', color: '#94a3b8', fontStyle: 'italic' }}>
+                  ({currentSegment.originalText})
+                </div>
+              </div>
+            ) : (
+              <div style={{ fontSize: '14px', color: '#64748b', fontStyle: 'italic' }}>
+                [ ... Bấm "Bắt đầu thuyết minh" để AI đọc phụ đề đồng bộ theo video ... ]
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
+      {/* Thông báo trạng thái */}
       {statusMsg.text && (
         <div style={{
           padding: '12px 16px',
@@ -110,18 +503,27 @@ export default function HomePages() {
         </div>
       )}
 
-      <ControlPanel settings={settings} onChangeSetting={handleChangeSetting} />
+      {/* 2. CẤU HÌNH NGÔN NGỮ ĐÍCH & GIỌNG ĐỌC AI (NAM / NỮ) */}
+      <ControlPanel settings={settings} onChangeSetting={handleChangeSetting} t={t} />
       
+      {/* 3. NÚT BẮT ĐẦU THUYẾT MINH & THANH TRƯỢT ÂM LƯỢNG */}
       <AudioPlayer 
         isRunning={isRunning} 
         settings={settings} 
         onToggleRunning={handleToggleRunning} 
         onChangeSetting={handleChangeSetting} 
+        t={t}
       />
 
+      {/* 4. BẢNG DANH SÁCH CÁC PHỤ ĐỀ ĐÃ QUA */}
       <Subtitles 
         showSubtitles={settings.showSubtitles} 
         onToggleSubtitles={handleToggleSubtitles} 
+        pastSegments={pastSegments}
+        currentLanguage={settings.targetLanguage}
+        currentVoice={settings.voice}
+        narrationVolume={settings.narrationVolume}
+        t={t}
       />
     </div>
   );

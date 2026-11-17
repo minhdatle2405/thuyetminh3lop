@@ -1,10 +1,10 @@
 import React from 'react';
 
-export default function AudioPlayer({ isRunning, settings, onToggleRunning, onChangeSetting }) {
+export default function AudioPlayer({ isRunning, settings, onToggleRunning, onChangeSetting, t }) {
   return (
     <div style={{ backgroundColor: '#ffffff', borderRadius: '10px', padding: '20px', marginBottom: '20px', boxShadow: '0 2px 4px rgba(0,0,0,0.05)' }}>
       <h3 style={{ margin: '0 0 16px 0', color: '#1e293b', fontSize: '18px', borderBottom: '2px solid #e2e8f0', paddingBottom: '8px' }}>
-        🎛️ Bảng Điều Khiển Âm Lượng & Tác Vụ
+        {t.audioControlTitle}
       </h3>
 
       <div style={{ textAlign: 'center', marginBottom: '20px' }}>
@@ -23,13 +23,13 @@ export default function AudioPlayer({ isRunning, settings, onToggleRunning, onCh
             transition: '0.2s'
           }}
         >
-          {isRunning ? '⏹️ DỪNG TIẾN TRÌNH (STOP)' : '▶️ BẮT ĐẦU THUYẾT MINH (START)'}
+          {isRunning ? t.btnStop : t.btnStart}
         </button>
       </div>
 
       <div style={{ marginBottom: '14px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px', fontSize: '14px', fontWeight: '500' }}>
-          <span>Âm lượng giọng video gốc:</span>
+          <span>{t.origVolumeLabel}</span>
           <b>{settings.originalVolume}%</b>
         </div>
         <input 
@@ -44,7 +44,7 @@ export default function AudioPlayer({ isRunning, settings, onToggleRunning, onCh
 
       <div>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px', fontSize: '14px', fontWeight: '500' }}>
-          <span>Âm lượng giọng đọc AI:</span>
+          <span>{t.narrationVolumeLabel}</span>
           <b>{settings.narrationVolume}%</b>
         </div>
         <input 
