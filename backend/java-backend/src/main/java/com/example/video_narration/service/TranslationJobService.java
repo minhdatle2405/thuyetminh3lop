@@ -79,9 +79,9 @@ public class TranslationJobService {
             job.setErrorMessage(errorMessage);
         }
 
-        if (status == JobStatus.RUNNING && job.getStartedAt() == null) {
+        if (status == JobStatus.PROCESSING && job.getStartedAt() == null) {
             job.setStartedAt(LocalDateTime.now());
-        } else if (status == JobStatus.COMPLETED || status == JobStatus.FAILED) {
+        } else if (status == JobStatus.COMPLETED || status == JobStatus.FAILED || status == JobStatus.CANCELLED) {
             job.setCompletedAt(LocalDateTime.now());
         }
 

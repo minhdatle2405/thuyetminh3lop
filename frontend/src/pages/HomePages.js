@@ -6,6 +6,15 @@ import AudioPlayer from '../components/AudioPlayer';
 import Subtitles from '../components/Subtitles';
 import { translations } from '../translations';
 
+function extractYoutubeVideoId(url) {
+  if (!url) return null;
+  const trimmed = String(url).trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  const regExp = /(?:youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
+  const match = trimmed.match(regExp);
+  return match ? match[1] : null;
+}
+
 export default function HomePages() {
   const [uiLang, setUiLang] = useState('vi');
   const t = translations[uiLang] || translations.vi;
@@ -34,12 +43,19 @@ export default function HomePages() {
   const timerRef = useRef(null);
   const currentTimeRef = useRef(0);
   const lastSpokenIdRef = useRef(null);
+  const lastPastCountRef = useRef(-1);
   const segmentsRef = useRef([]);
   const currentSegmentRef = useRef(null);
   const isRunningRef = useRef(false);
   const isVideoPlayingRef = useRef(false);
   const settingsRef = useRef(settings);
   const playerRef = useRef(null);
+  const isPlayerReadyRef = useRef(false);
+  const playerErrorRef = useRef(false);
+  const pendingVideoRef = useRef({ videoId: null, autoPlay: false });
+  const initialVideoIdRef = useRef(currentVideoId);
+  const loadedVideoIdRef = useRef(null);
+  const onPlayerStateChangeRef = useRef(null);
 
   useEffect(() => {
     segmentsRef.current = segments;
@@ -63,7 +79,7 @@ export default function HomePages() {
 
   // Điều khiển âm lượng video gốc trực tiếp qua YouTube Iframe API Player
   useEffect(() => {
-    if (playerRef.current && typeof playerRef.current.setVolume === 'function') {
+    if (playerRef.current && isPlayerReadyRef.current && typeof playerRef.current.setVolume === 'function') {
       try {
         const vol = Number(settings.originalVolume);
         playerRef.current.setVolume(vol);
@@ -78,60 +94,149 @@ export default function HomePages() {
     }
   }, [settings.originalVolume]);
 
-  // Khởi tạo YouTube Iframe API
+  // Nạp hoặc chuyển video vào player mà không destroy iframe
+  const loadVideoIntoPlayer = (videoId, autoPlay = false) => {
+    if (!videoId) return;
+    playerErrorRef.current = false;
+
+    if (playerRef.current && isPlayerReadyRef.current) {
+      try {
+        if (autoPlay && typeof playerRef.current.loadVideoById === 'function') {
+          playerRef.current.loadVideoById(videoId);
+        } else if (typeof playerRef.current.cueVideoById === 'function') {
+          playerRef.current.cueVideoById(videoId);
+        }
+        pendingVideoRef.current = { videoId: null, autoPlay: false };
+        return;
+      } catch (err) {
+        console.warn('Lỗi nạp video vào YouTube Player:', err);
+      }
+    }
+
+    pendingVideoRef.current = { videoId, autoPlay };
+  };
+
+  // Khởi tạo YouTube Iframe API một lần duy nhất khi mount
   useEffect(() => {
-    if (!window.YT) {
+    let isMounted = true;
+    let pollTimer = null;
+
+    if (!document.querySelector('script[src="https://www.youtube.com/iframe_api"]')) {
       const tag = document.createElement('script');
       tag.src = 'https://www.youtube.com/iframe_api';
       const firstScriptTag = document.getElementsByTagName('script')[0];
-      firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+      if (firstScriptTag && firstScriptTag.parentNode) {
+        firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
+      } else {
+        document.head.appendChild(tag);
+      }
     }
 
     const initPlayer = () => {
-      if (window.YT && window.YT.Player) {
-        playerRef.current = new window.YT.Player('youtube-player-iframe', {
-          videoId: currentVideoId,
-          playerVars: {
-            enablejsapi: 1,
-            origin: window.location.origin,
-          },
-          events: {
-            onReady: (e) => {
-              if (e.target && typeof e.target.setVolume === 'function') {
-                e.target.setVolume(settings.originalVolume);
+      if (!isMounted || playerRef.current) return;
+      if (!window.YT || !window.YT.Player) return;
+      const container = document.getElementById('youtube-player-iframe');
+      if (!container) return;
+
+      isPlayerReadyRef.current = false;
+      playerErrorRef.current = false;
+
+      playerRef.current = new window.YT.Player('youtube-player-iframe', {
+        videoId: pendingVideoRef.current.videoId || initialVideoIdRef.current,
+        playerVars: {
+          enablejsapi: 1,
+          origin: window.location.origin,
+          rel: 0,
+        },
+        events: {
+          onReady: (e) => {
+            if (!isMounted) return;
+            isPlayerReadyRef.current = true;
+            if (e.target && typeof e.target.setVolume === 'function') {
+              const vol = Number(settingsRef.current.originalVolume);
+              e.target.setVolume(vol);
+              if (vol === 0) e.target.mute();
+            }
+
+            const pending = pendingVideoRef.current;
+            if (pending.videoId) {
+              if (pending.autoPlay && typeof e.target.loadVideoById === 'function') {
+                e.target.loadVideoById(pending.videoId);
+              } else if (typeof e.target.cueVideoById === 'function') {
+                e.target.cueVideoById(pending.videoId);
               }
-            },
-            onStateChange: onPlayerStateChange,
+              pendingVideoRef.current = { videoId: null, autoPlay: false };
+            } else if (pending.autoPlay && typeof e.target.playVideo === 'function') {
+              e.target.playVideo();
+              pendingVideoRef.current = { videoId: null, autoPlay: false };
+            }
           },
-        });
-      }
+          onStateChange: (event) => {
+            if (onPlayerStateChangeRef.current) {
+              onPlayerStateChangeRef.current(event);
+            }
+          },
+          onError: (event) => {
+            console.warn('YouTube Player Error:', event.data);
+            playerErrorRef.current = true;
+            if (event.data === 101 || event.data === 150) {
+              setStatusMsg({
+                text: '⚠️ Video YouTube này chặn phát nhúng trên website ngoài. Hệ thống sẽ chạy phụ đề & thuyết minh theo bộ đếm thời gian dự phòng.',
+                type: 'info',
+              });
+            }
+          },
+        },
+      });
     };
 
     if (window.YT && window.YT.Player) {
       initPlayer();
     } else {
-      window.onYouTubeIframeAPIReady = initPlayer;
+      const prevReady = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        if (typeof prevReady === 'function') prevReady();
+        initPlayer();
+      };
+      // Dự phòng nếu script YouTube đã load xong ngay trước khi gán callback
+      pollTimer = setInterval(() => {
+        if (window.YT && window.YT.Player) {
+          clearInterval(pollTimer);
+          initPlayer();
+        }
+      }, 200);
     }
 
     return () => {
-      if (playerRef.current && playerRef.current.destroy) {
-        playerRef.current.destroy();
+      isMounted = false;
+      if (pollTimer) clearInterval(pollTimer);
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (playerRef.current && typeof playerRef.current.destroy === 'function') {
+        try {
+          playerRef.current.destroy();
+        } catch (e) {}
       }
+      playerRef.current = null;
+      isPlayerReadyRef.current = false;
     };
-  }, [currentVideoId]);
+  }, []);
 
   // Bắt sự kiện khi người dùng Play/Pause trực tiếp trên video YouTube
   const onPlayerStateChange = (event) => {
     if (event.data === 1) { // PLAYING
       console.log('Video đang PHÁT');
+      playerErrorRef.current = false;
       setIsVideoPlaying(true);
+      isVideoPlayingRef.current = true;
       startSyncWithPlayer();
     } else if (event.data === 2 || event.data === 0) { // PAUSED / ENDED
       console.log('Video TẠM DỪNG / KẾT THÚC');
       setIsVideoPlaying(false);
+      isVideoPlayingRef.current = false;
       pauseSyncLoop();
     }
   };
+  onPlayerStateChangeRef.current = onPlayerStateChange;
 
   // Nạp video YouTube & Dịch phụ đề
   const handleLoadAndTranslate = async () => {
@@ -139,6 +244,7 @@ export default function HomePages() {
 
     try {
       setIsLoadingVideo(true);
+      stopCurrentAI();
       setStatusMsg({ text: t.loadingYoutube, type: 'info' });
 
       const res = await narrationApi.loadAndTranslateYoutube({
@@ -149,18 +255,23 @@ export default function HomePages() {
 
       if (res.data?.data) {
         const data = res.data.data;
+        const nextSegments = data.segments || [];
+        loadedVideoIdRef.current = data.videoId;
+        segmentsRef.current = nextSegments;
+        lastSpokenIdRef.current = null;
+        lastPastCountRef.current = 0;
+        currentTimeRef.current = 0;
+
         setCurrentVideoId(data.videoId);
-        setSegments(data.segments || []);
+        setSegments(nextSegments);
         setCurrentSegment(null);
         setPastSegments([]);
         setStatusMsg({
-          text: `✅ ${res.data.message} (${data.segments?.length || 0} phân đoạn đã được nạp sẵn sàng).`,
+          text: `✅ ${res.data.message} (${nextSegments.length} phân đoạn đã được nạp sẵn sàng).`,
           type: 'success'
         });
 
-        if (playerRef.current && playerRef.current.cueVideoById) {
-          playerRef.current.cueVideoById(data.videoId);
-        }
+        loadVideoIntoPlayer(data.videoId, isRunningRef.current);
       }
     } catch (err) {
       console.error(err);
@@ -195,44 +306,67 @@ export default function HomePages() {
     if (timerRef.current) clearInterval(timerRef.current);
 
     timerRef.current = setInterval(() => {
-      let currTime = 0;
-      if (playerRef.current && typeof playerRef.current.getCurrentTime === 'function') {
-        currTime = playerRef.current.getCurrentTime();
-      } else {
-        currentTimeRef.current += 0.25;
+      let currTime = currentTimeRef.current;
+      const player = playerRef.current;
+
+      if (player && isPlayerReadyRef.current && !playerErrorRef.current && typeof player.getCurrentTime === 'function') {
+        const state = typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
+        const ytTime = Number(player.getCurrentTime()) || 0;
+        currTime = ytTime;
+        currentTimeRef.current = ytTime;
+        if (state === 1 && !isVideoPlayingRef.current) {
+          isVideoPlayingRef.current = true;
+          setIsVideoPlaying(true);
+        }
+      } else if (isRunningRef.current && (playerErrorRef.current || !isPlayerReadyRef.current)) {
+        currentTimeRef.current += 0.2;
         currTime = currentTimeRef.current;
       }
 
       const currentList = segmentsRef.current;
       if (!currentList || currentList.length === 0) return;
 
-      const active = currentList.find((seg) => currTime >= seg.start && currTime <= seg.end);
+      // Tìm phân đoạn khớp thời gian hiện tại (ưu tiên câu mới nhất nếu có chồng lấn)
+      let active = null;
+      for (let i = currentList.length - 1; i >= 0; i--) {
+        const seg = currentList[i];
+        if (currTime >= seg.start && currTime <= seg.end) {
+          active = seg;
+          break;
+        }
+      }
+
       if (active) {
-        setCurrentSegment(active);
+        if (
+          !currentSegmentRef.current ||
+          currentSegmentRef.current.id !== active.id ||
+          currentSegmentRef.current.translatedText !== active.translatedText
+        ) {
+          currentSegmentRef.current = active;
+          setCurrentSegment(active);
+        }
 
         // KHI BẮT GẶP PHÂN ĐOẠN MỚI: AI TỰ ĐỘNG ĐỌC
         if (lastSpokenIdRef.current !== active.id) {
           lastSpokenIdRef.current = active.id;
 
-          setPastSegments((prev) => {
-            if (!prev.some((p) => p.id === active.id)) {
-              return [...prev, active];
-            }
-            return prev;
-          });
-
-          // KÍCH HOẠT AI ĐỌC
           if (isRunningRef.current) {
             triggerAISpeech(active);
           }
         }
-      } else {
-        const passed = currentList.filter((seg) => currTime > seg.end);
-        if (passed.length > 0) {
-          setPastSegments(passed);
-        }
+      } else if (currTime < currentList[0].start && currentSegmentRef.current) {
+        currentSegmentRef.current = null;
+        lastSpokenIdRef.current = null;
+        setCurrentSegment(null);
       }
-    }, 250);
+
+      // Cập nhật danh sách các phụ đề đã chạy qua (hoặc đang chạy)
+      const passed = currentList.filter((seg) => currTime >= seg.start);
+      if (passed.length !== lastPastCountRef.current) {
+        lastPastCountRef.current = passed.length;
+        setPastSegments(passed);
+      }
+    }, 200);
   };
 
   const pauseSyncLoop = () => {
@@ -244,27 +378,51 @@ export default function HomePages() {
   const handleToggleRunning = async () => {
     try {
       if (!isRunning) {
-        if (!segments || segments.length === 0) {
+        const requestedVideoId = extractYoutubeVideoId(videoUrl);
+        const needsReload =
+          !segmentsRef.current ||
+          segmentsRef.current.length === 0 ||
+          (requestedVideoId && requestedVideoId !== loadedVideoIdRef.current);
+
+        let targetVideoId = loadedVideoIdRef.current || currentVideoId;
+
+        if (needsReload) {
           setIsLoadingVideo(true);
           const res = await narrationApi.loadAndTranslateYoutube({
             videoUrl: videoUrl.trim(),
             targetLanguage: settings.targetLanguage,
             voice: settings.voice,
           });
-          const segs = res.data?.data?.segments || [];
+          const data = res.data?.data;
+          const segs = data?.segments || [];
+          targetVideoId = data?.videoId || requestedVideoId || targetVideoId;
+
+          loadedVideoIdRef.current = targetVideoId;
+          segmentsRef.current = segs;
+          lastSpokenIdRef.current = null;
+          lastPastCountRef.current = 0;
+          currentTimeRef.current = 0;
+
           setSegments(segs);
-          if (res.data?.data?.videoId) {
-            setCurrentVideoId(res.data.data.videoId);
+          setCurrentSegment(null);
+          setPastSegments([]);
+          if (targetVideoId) {
+            setCurrentVideoId(targetVideoId);
           }
           setIsLoadingVideo(false);
         }
 
         await narrationApi.startNarration(settings);
+        isRunningRef.current = true;
         setIsRunning(true);
         setStatusMsg({ text: '🎙️ ' + t.startSuccess, type: 'success' });
 
-        if (playerRef.current && typeof playerRef.current.playVideo === 'function') {
+        if (needsReload) {
+          loadVideoIntoPlayer(targetVideoId, true);
+        } else if (playerRef.current && isPlayerReadyRef.current && typeof playerRef.current.playVideo === 'function') {
           playerRef.current.playVideo();
+        } else {
+          pendingVideoRef.current = { videoId: targetVideoId, autoPlay: true };
         }
 
         startSyncWithPlayer();
@@ -274,9 +432,13 @@ export default function HomePages() {
         }
       } else {
         await narrationApi.stopNarration();
+        isRunningRef.current = false;
         setIsRunning(false);
         setStatusMsg({ text: t.stopSuccess, type: 'info' });
         pauseSyncLoop();
+        if (playerRef.current && isPlayerReadyRef.current && typeof playerRef.current.pauseVideo === 'function') {
+          playerRef.current.pauseVideo();
+        }
       }
     } catch (err) {
       setIsLoadingVideo(false);
@@ -315,6 +477,7 @@ export default function HomePages() {
           if (res.data?.data) {
             const { translatedText, audioUrl } = res.data.data;
             const updatedActive = { ...activeSeg, translatedText, audioUrl };
+            currentSegmentRef.current = updatedActive;
             setCurrentSegment(updatedActive);
 
             if (isRunningRef.current && isVideoPlayingRef.current) {
@@ -331,10 +494,21 @@ export default function HomePages() {
           voice: updatedSettings.voice,
         }).then((res) => {
           if (res.data?.data) {
-            setSegments(res.data.data);
+            const translatedList = res.data.data;
+            segmentsRef.current = translatedList;
+            setSegments(translatedList);
+
+            if (currentSegmentRef.current) {
+              const matchedActive = translatedList.find((m) => m.id === currentSegmentRef.current.id);
+              if (matchedActive) {
+                currentSegmentRef.current = matchedActive;
+                setCurrentSegment(matchedActive);
+              }
+            }
+
             setPastSegments((prev) => {
               return prev.map((p) => {
-                const matched = res.data.data.find((m) => m.id === p.id);
+                const matched = translatedList.find((m) => m.id === p.id);
                 return matched ? { ...p, translatedText: matched.translatedText, audioUrl: matched.audioUrl } : p;
               });
             });
@@ -427,6 +601,11 @@ export default function HomePages() {
             placeholder={t.videoPlaceholder} 
             value={videoUrl}
             onChange={(e) => setVideoUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !isLoadingVideo) {
+                handleLoadAndTranslate();
+              }
+            }}
             style={{ flex: 1, padding: '10px', borderRadius: '6px', border: '1px solid #cbd5e1', outline: 'none' }}
           />
           <button 
@@ -482,7 +661,11 @@ export default function HomePages() {
               </div>
             ) : (
               <div style={{ fontSize: '14px', color: '#64748b', fontStyle: 'italic' }}>
-                [ ... Bấm "Bắt đầu thuyết minh" để AI đọc phụ đề đồng bộ theo video ... ]
+                {isVideoPlaying
+                  ? (uiLang === 'en' ? '⏳ Playing video — waiting for the next subtitle segment...' : '⏳ Video đang phát — đang chờ đến câu phụ đề...')
+                  : isRunning
+                    ? (uiLang === 'en' ? '⏳ Narration active — press Play on the video if it has not started yet.' : '⏳ Đã bật thuyết minh — nếu video chưa tự chạy hãy bấm Play trên màn hình video.')
+                    : (uiLang === 'en' ? '[ ... Click "START" to play video and synchronized subtitles ... ]' : '[ ... Bấm "Bắt đầu thuyết minh" để AI đọc phụ đề đồng bộ theo video ... ]')}
               </div>
             )}
           </div>

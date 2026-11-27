@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: com.example.video_narration.controller.ProcessingConfigControllerTest
+-------------------------------------------------------------------------------
+Tests run: 13, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.743 s -- in com.example.video_narration.controller.ProcessingConfigControllerTest

@@ -6,9 +6,11 @@ const googleTTS = require('google-tts-api');
 // Hàm trích xuất video ID từ nhiều định dạng URL YouTube
 function extractYoutubeVideoId(url) {
   if (!url) return null;
-  const regExp = /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=)([^#&?]*).*/;
-  const match = url.trim().match(regExp);
-  return (match && match[2].length === 11) ? match[2] : null;
+  const trimmed = String(url).trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  const regExp = /(?:youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
+  const match = trimmed.match(regExp);
+  return match ? match[1] : null;
 }
 
 // Lấy thông tin tiêu đề và tác giả video qua oEmbed
@@ -129,6 +131,17 @@ const FALLBACK_TRANSCRIPTS = [
   }
 ];
 
+function decodeCaptionText(text) {
+  return String(text || '')
+    .replace(/&amp;#39;|&#39;|&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Lấy danh sách phụ đề video YouTube (Đa tầng)
  */
@@ -142,13 +155,29 @@ async function fetchYoutubeCaptions(videoIdOrUrl) {
   try {
     const rawSegments = await YoutubeTranscript.fetchTranscript(videoId);
     if (rawSegments && rawSegments.length > 0) {
-      console.log(`✅ Lấy thành công ${rawSegments.length} câu phụ đề từ YouTube CC.`);
-      return rawSegments.map((seg, idx) => ({
-        id: idx + 1,
-        start: seg.offset ? seg.offset / 1000 : 0,
-        duration: seg.duration ? seg.duration / 1000 : 3.0,
-        text: seg.text.replace(/&amp;#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
-      }));
+      // youtube-transcript v1.3.1 trả về milliseconds cho srv3 XML (<p t="ms" d="ms">),
+      // nhưng trả về seconds cho classic XML (<text start="s" dur="s">).
+      const maxDuration = Math.max(...rawSegments.map((s) => Number(s.duration) || 0));
+      const isMilliseconds = maxDuration > 100;
+      const scale = isMilliseconds ? 1000 : 1;
+
+      console.log(`✅ Lấy thành công ${rawSegments.length} câu phụ đề từ YouTube CC (${isMilliseconds ? 'ms' : 's'}).`);
+      const normalized = rawSegments
+        .map((seg, idx) => {
+          const start = Number(seg.offset) ? Number(seg.offset) / scale : 0;
+          const rawDur = Number(seg.duration) ? Number(seg.duration) / scale : 3.0;
+          return {
+            id: idx + 1,
+            start,
+            duration: Math.max(1.2, rawDur),
+            text: decodeCaptionText(seg.text),
+          };
+        })
+        .filter((seg) => seg.text.length > 0);
+
+      if (normalized.length > 0) {
+        return normalized.map((seg, idx) => ({ ...seg, id: idx + 1 }));
+      }
     }
   } catch (err) {
     console.warn(`[YouTube CC Disabled/Unavailable]: Video ${videoId} tắt CC hoặc không có phụ đề sẵn. Chuyển sang quét lời bài hát/thoại đồng bộ.`);
@@ -183,33 +212,52 @@ async function processYoutubeSubtitlesAndAudio({ videoUrl, targetLang = 'vi', vo
   }
 
   const rawSegments = await fetchYoutubeCaptions(videoId);
+  const voiceTargetLang = (targetLang || 'vi').toLowerCase();
+  const targetSegments = rawSegments.slice(0, 150);
   const processedSegments = [];
-  const voiceTargetLang = targetLang || 'vi';
 
-  // Lấy danh sách phân đoạn (tối đa 40 câu cho bài hát/video)
-  for (const seg of rawSegments.slice(0, 40)) {
-    const translated = await translateText(seg.text, voiceTargetLang);
+  // Dịch song song theo batch để tránh nghẽn cổ chai tuần tự nhưng không spam API
+  const BATCH_SIZE = 8;
+  for (let i = 0; i < targetSegments.length; i += BATCH_SIZE) {
+    const batch = targetSegments.slice(i, i + BATCH_SIZE);
+    const batchResults = await Promise.all(
+      batch.map(async (seg, offsetIdx) => {
+        const globalIdx = i + offsetIdx;
+        const nextSeg = targetSegments[globalIdx + 1];
+        const translated = await translateText(seg.text, voiceTargetLang);
 
-    let audioUrl = null;
-    try {
-      audioUrl = googleTTS.getAudioUrl(translated, {
-        lang: voiceTargetLang,
-        slow: false,
-        host: 'https://translate.google.com',
-        timeout: 10000,
-      });
-    } catch (e) {
-      console.warn(`Lỗi sinh audio đoạn:`, e.message);
-    }
+        let audioUrl = null;
+        try {
+          const safeTtsText = translated.trim().slice(0, 200);
+          if (safeTtsText) {
+            audioUrl = googleTTS.getAudioUrl(safeTtsText, {
+              lang: voiceTargetLang,
+              slow: false,
+              host: 'https://translate.google.com',
+              timeout: 10000,
+            });
+          }
+        } catch (e) {
+          console.warn(`Lỗi sinh audio đoạn:`, e.message);
+        }
 
-    processedSegments.push({
-      id: seg.id,
-      start: seg.start,
-      end: seg.start + seg.duration,
-      originalText: seg.text,
-      translatedText: translated,
-      audioUrl: audioUrl,
-    });
+        // Tránh chồng lấn thời gian giữa câu hiện tại và câu kế tiếp
+        let end = seg.start + seg.duration;
+        if (nextSeg && nextSeg.start > seg.start) {
+          end = Math.min(end, Math.max(seg.start + 0.8, nextSeg.start - 0.05));
+        }
+
+        return {
+          id: seg.id,
+          start: Number(seg.start.toFixed(3)),
+          end: Number(end.toFixed(3)),
+          originalText: seg.text,
+          translatedText: translated,
+          audioUrl,
+        };
+      })
+    );
+    processedSegments.push(...batchResults);
   }
 
   return {
