@@ -40,28 +40,38 @@ async function translateTextAndSynthesize({ text, targetLang = 'vi', voice = 'Na
 async function retranslateSegmentsList({ segments = [], targetLang = 'vi', voice = 'Nam' }) {
   const updatedSegments = [];
   const lang = targetLang.toLowerCase();
+  const BATCH_SIZE = 8;
 
-  for (const seg of segments) {
-    const textToTranslate = seg.originalText || seg.text || '';
-    const translated = await translateText(textToTranslate, lang);
+  for (let i = 0; i < segments.length; i += BATCH_SIZE) {
+    const batch = segments.slice(i, i + BATCH_SIZE);
+    const batchResults = await Promise.all(
+      batch.map(async (seg) => {
+        const textToTranslate = seg.originalText || seg.text || '';
+        const translated = await translateText(textToTranslate, lang);
 
-    let audioUrl = null;
-    try {
-      audioUrl = googleTTS.getAudioUrl(translated, {
-        lang: lang,
-        slow: false,
-        host: 'https://translate.google.com',
-        timeout: 10000,
-      });
-    } catch (e) {
-      console.warn(`Sinh audio phân đoạn lỗi:`, e.message);
-    }
+        let audioUrl = null;
+        try {
+          const safeTtsText = translated.trim().slice(0, 200);
+          if (safeTtsText) {
+            audioUrl = googleTTS.getAudioUrl(safeTtsText, {
+              lang: lang,
+              slow: false,
+              host: 'https://translate.google.com',
+              timeout: 10000,
+            });
+          }
+        } catch (e) {
+          console.warn(`Sinh audio phân đoạn lỗi:`, e.message);
+        }
 
-    updatedSegments.push({
-      ...seg,
-      translatedText: translated,
-      audioUrl,
-    });
+        return {
+          ...seg,
+          translatedText: translated,
+          audioUrl,
+        };
+      })
+    );
+    updatedSegments.push(...batchResults);
   }
 
   return updatedSegments;
